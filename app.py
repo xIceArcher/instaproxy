@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import unescape
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ GRAPHQL_QUERY_ID = "27060936386852803"
 DEFAULT_POST_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_USER_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_STORY_TTL_SECONDS = 24 * 60 * 60
+INSTAGRAM_EPOCH_MS = 1_314_220_021_721
 
 EMBED_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -165,13 +167,30 @@ class InstagramService:
             shortcode = cls.STORY_ALPHABET[remainder] + shortcode
         return shortcode
 
+    @classmethod
+    def _shortcode_to_timestamp(cls, shortcode: str) -> int | None:
+        value = 0
+        for char in shortcode:
+            try:
+                digit = cls.STORY_ALPHABET.index(char)
+            except ValueError:
+                return None
+            value = value * 64 + digit
+        timestamp_ms = (value >> 23) + INSTAGRAM_EPOCH_MS
+        return timestamp_ms // 1000 if value else None
+
     def _load_raw_post(self, shortcode: str) -> dict[str, Any] | None:
-        return self._try_methods(
+        raw_post = self._try_methods(
             (
                 lambda: self._load_main_post(shortcode),
                 lambda: self._load_graphql_post(shortcode),
+                lambda: self._load_embed_post(shortcode),
             )
         )
+        if raw_post is not None:
+            taken_at = raw_post.get("taken_at") or raw_post.get("taken_at_timestamp")
+            raw_post["taken_at"] = taken_at or self._shortcode_to_timestamp(shortcode)
+        return raw_post
 
     def _load_main_post(self, shortcode: str) -> dict[str, Any] | None:
         response = self._request(
@@ -234,6 +253,16 @@ class InstagramService:
         except (AttributeError, TypeError):
             return None
         return items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else None
+
+    def _load_embed_post(self, shortcode: str) -> dict[str, Any] | None:
+        response = self._request(
+            "GET",
+            f"https://www.instagram.com/p/{shortcode}/embed/captioned",
+            EMBED_HEADERS,
+        )
+        if response is None:
+            return None
+        return self._extract_raw_post(self._parse_embed_payload(response.text))
 
     def _load_raw_user(self, username: str) -> dict[str, Any] | None:
         return self._try_methods(
@@ -317,6 +346,67 @@ class InstagramService:
         return user if isinstance(user, dict) else None
 
     # Parsing helpers
+
+    @staticmethod
+    def _parse_embed_payload(html: str) -> dict[str, Any] | None:
+        for encoded in re.findall(r'"contextJSON":"((?:\\.|[^"\\])*)"', html):
+            try:
+                parsed = json.loads(json.loads(f'"{encoded}"'))
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and (
+                "gql_data" in parsed or "shortcode_media" in parsed
+            ):
+                return parsed
+
+        # Some image embeds omit contextJSON but expose the media on the Embed node.
+        embed = re.search(r'<div\b(?=[^>]*class="[^"]*\bEmbed\b)([^>]*)>', html)
+        if embed:
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', embed.group(1)))
+            media_id = attrs.get("data-media-id")
+            media_type = attrs.get("data-media-type")
+            # Select the media image rather than the profile avatar.
+            image_urls = re.findall(r'<img\b[^>]*src="(https?://[^"]+)"', html)
+            image_url = next(
+                (
+                    url
+                    for url in image_urls
+                    if "/v/t51." in url and "s150x150" not in url
+                ),
+                None,
+            )
+            if media_id and media_type == "GraphImage" and image_url:
+                permalink_match = re.search(
+                    r'/p/([^/?]+)', attrs.get("data-permalink", "")
+                )
+                return {
+                    "shortcode": permalink_match.group(1) if permalink_match else None,
+                    "taken_at": None,
+                    "owner": {"id": attrs.get("data-owner-id")},
+                    "display_url": unescape(image_url),
+                    "display_resources": [
+                        {
+                            "src": unescape(image_url),
+                            "config_width": 1080,
+                            "config_height": 1080,
+                        }
+                    ],
+                }
+
+        return None
+
+    @staticmethod
+    def _extract_raw_post(parsed: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not parsed:
+            return None
+        if isinstance(parsed.get("shortcode_media"), dict):
+            return parsed["shortcode_media"]
+        gql_data = parsed.get("gql_data")
+        if isinstance(gql_data, dict) and isinstance(gql_data.get("shortcode_media"), dict):
+            return gql_data["shortcode_media"]
+        if parsed.get("display_resources"):
+            return parsed
+        return None
 
     @staticmethod
     def _find_nested_post(payload: Any, shortcode: str) -> dict[str, Any] | None:
@@ -449,7 +539,7 @@ class InstagramService:
     @classmethod
     def _normalize_post(cls, raw_post: dict[str, Any]) -> dict[str, Any]:
         shortcode = raw_post.get("shortcode") or raw_post.get("code")
-        taken_at = raw_post.get("taken_at") or raw_post.get("taken_at_timestamp")
+        taken_at = raw_post.get("taken_at")
         owner = raw_post.get("owner") or raw_post.get("user") or {}
         if not isinstance(owner, dict):
             owner = {}
@@ -469,7 +559,7 @@ class InstagramService:
     @classmethod
     def _normalize_story(cls, raw_post: dict[str, Any], story_id: str) -> dict[str, Any]:
         media = cls._normalize_story_media(raw_post)
-        taken_at = raw_post.get("taken_at") or raw_post.get("taken_at_timestamp")
+        taken_at = raw_post.get("taken_at")
         media_type = 1 if "image_versions2" in media else 2
 
         owner = raw_post.get("owner") or raw_post.get("user") or {}
