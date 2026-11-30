@@ -482,24 +482,17 @@ class InstagramService:
             return {"video_versions": child["video_versions"]}
         if "image_versions2" in child and child["image_versions2"]:
             return {"image_versions2": child["image_versions2"]}
-        if child.get("is_video") and (child.get("video_url") or child.get("display_resources")):
+        # Instagram can mark media as video while only returning its JPEG
+        # first-frame thumbnails. Do not expose those image URLs as videos.
+        if child.get("is_video") and child.get("video_url"):
             dimensions = child.get("dimensions") or {}
-            resources = child.get("display_resources") or []
-            versions = ([
+            versions = [
                 {
                     "url": child["video_url"],
                     "width": dimensions.get("width"),
                     "height": dimensions.get("height"),
                 }
-            ] if child.get("video_url") else [
-                {
-                    "url": resource.get("src"),
-                    "width": resource.get("config_width"),
-                    "height": resource.get("config_height"),
-                }
-                for resource in resources
-                if isinstance(resource, dict) and resource.get("src")
-            ])
+            ]
             return {
                 "video_versions": versions
             }
